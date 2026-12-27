@@ -1,0 +1,119 @@
+name: V2 Verify
+
+on:
+  push:
+    branches: [v2-heapown]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XCODE_VERSION: "27.2"
+  NDK_VERSION: 29.0.14206865
+  RVG_COMMITTED_METALLIBS: 1
+
+jobs:
+  host-ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchains (NDK 29 and ninja)
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - name: GPU sources series check and apply (reims-vgpu + metal2vulkan)
+        run: scripts/gpu-sources.sh reims-vgpu metal2vulkan
+
+      - name: Rust toolchain for metal2vulkan
+        run: |
+          cd work/src/metal2vulkan
+          rustup toolchain install
+
+      - name: Pure logic unit tests (no GPU needed)
+        run: |
+          cd work/src/metal2vulkan
+          cargo test -p metal2vulkan-runtime --lib private_heap_own
+
+      - name: Compile-check device-cfg tests under m2v_cpu_icd
+        run: |
+          cd work/src/metal2vulkan
+          RUSTFLAGS="--cfg m2v_cpu_icd" cargo check -p metal2vulkan-runtime --tests
+
+      - name: Run new device test on lavapipe CPU Vulkan ICD (informational)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers vulkan-tools
+          ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd.*.json | head -1)
+          echo "Using ICD: $ICD"
+          cd work/src/metal2vulkan
+          VK_ICD_FILENAMES="$ICD" RUSTFLAGS="--cfg m2v_cpu_icd" cargo test -p metal2vulkan-runtime --lib every_device_private_heap_own_agrees_with_size_query -- --nocapture
+
+      - name: Build Android host library (libreims_vgpu.so)
+        run: |
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          cd "$GITHUB_WORKSPACE"
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so
+          mkdir -p out-host
+          cp build/gpu/dist/lib/libreims_vgpu.so out-host/libreims_vgpu.so
+          ls -l out-host/libreims_vgpu.so
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libreims-vgpu-host-v2
+          path: out-host/libreims_vgpu.so
+          retention-days: 3
+          if-no-files-found: error
+
+  guest-mac:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Xcode 27.2
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun -sdk macosx metal --version
+
+      - name: GPU sources (reims-vgpu) series check
+        run: scripts/gpu-sources.sh reims-vgpu
+
+      - name: Guest bundle unit tests (arm64)
+        run: make -C work/src/reims-vgpu/guest/bundle test ARCH=arm64
+
+      - name: Metal bundle (iOS)
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      - name: Pack iOS bundle
+        run: |
+          mkdir -p out-ios
+          tar -cf out-ios/reims-bundle-v2.tar -C build/gpu bundle/reims-graphics.bundle
+          ls -l out-ios/reims-bundle-v2.tar
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reims-bundle-ios-v2
+          path: out-ios/reims-bundle-v2.tar
+          retention-days: 3
+          if-no-files-found: error
