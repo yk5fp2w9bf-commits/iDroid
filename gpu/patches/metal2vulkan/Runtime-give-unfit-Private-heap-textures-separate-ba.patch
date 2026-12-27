@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yk5fp2w9bf-commits
+ <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:46:36 +0800
+Subject: [PATCH] Runtime: give unfit Private heap textures separate backing
+ with HeapOwn
+
+Where a Private texture's image asks for dedicated memory or excludes the
+heap's Private memory type, heap_fit refuses and the texture cannot bind to
+the heap block. Give such an image its own pooled allocation through the
+existing HeapOwn source, which still records the heap in hazard sets and
+holds its block, and answer the real image requirements in the heap texture
+size query so guest heaps account real capacity. Only shapes that fail
+heap_fit take HeapOwn; fitting shapes keep Source::Heap and their exact
+placement and aliasing. Each HeapOwn placement is checked with heap_place
+against the same size query answer (alignment, heap range and block bounds).
+Advance RUNTIME_VERSION from 2718 to 2719 because heap texture size queries
+and placements now accept shapes they previously refused.
+
+Upstream-Status: Pending
+Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 200 +++++++++++++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 3 files changed, 200 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..5df8b952197027d29df8e2fbb9fc99eddecbb3b2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -118,6 +118,7 @@ labels! {
+     AliasExamined = "alias_examined",
+     AliasFirstUse = "alias_first_use",
+     AliasHandedOver = "alias_handed_over",
++    AliasHeapOwn = "alias_heap_own",
+     AliasHeapOver = "alias_heap_over",
+     AliasHostWrite = "alias_host_write",
+     AliasInPlace = "alias_in_place",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bee930ee11b4e94eeede600127158392f7a6f355..ea4c6749dfe10a9df1e824caff96fd76e3ba2792 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2312,8 +2312,10 @@ impl Device {
+     ///
+     /// Err: as [`Device::new_texture`], but for the index and allocation errors, and, for a
+     /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
+-    /// [`Gap::HeapTexture`] for an image the device requires an allocation of its own for, or
+-    /// that does not take the Private memory type.
++    /// For a `Private` texture whose image asks for dedicated memory or excludes the heap's
++    /// `Private` memory type, answers its real image size and alignment (the image takes its
++    /// own allocation in the heap rather than the heap block's memory). [`Gap::HeapTexture`]
++    /// for another heap image the device cannot fit.
+     pub fn heap_texture_size_and_align(
+         &self,
+         descriptor: &TextureDescriptor,
+@@ -2323,6 +2325,15 @@ impl Device {
+         }
+         let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
+         let private = MemoryClass::Private;
++        if descriptor.storage_mode == StorageMode::Private {
++            let private_bit = 1u32 << self.core().memory_type(private);
++            if private_heap_image_needs_own(requirements.memory_type_bits, dedicated, private_bit) {
++                return Ok(SizeAndAlign {
++                    size: requirements.size,
++                    align: requirements.alignment,
++                });
++            }
++        }
+         heap_fit(self.core(), descriptor, private, &requirements, dedicated)
+     }
+ 
+@@ -2787,6 +2798,24 @@ impl Device {
+                 pixel_format: descriptor.pixel_format,
+             }));
+         }
++        if descriptor.storage_mode == StorageMode::Private {
++            let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++            let private_bit = 1u32 << core.memory_type(MemoryClass::Private);
++            if private_heap_image_needs_own(requirements.memory_type_bits, dedicated, private_bit) {
++                // Separate image backing in the heap (`HeapOwn`): keeps the heap's hazard
++                // tracking and block lifetime, without binding into the heap's memory. Only
++                // shapes that cannot fit the block take this path; every shape that fits keeps
++                // `Source::Heap` and its exact placement and aliasing behaviour above. Its
++                // place in the heap is checked with the size query's answer, as an image in
++                // the heap's memory is (`heap_place`).
++                let fit = SizeAndAlign {
++                    size: requirements.size,
++                    align: requirements.alignment,
++                };
++                heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
++                return Ok(Source::HeapOwn(block, heap));
++            }
++        }
+         Ok(Source::Heap(block, heap, offset))
+     }
+ 
+@@ -7395,6 +7424,13 @@ fn image_info<'a, 'b: 'a>(
+ /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
+ /// `dedicated`: the device requires an allocation of its own for the image.
+ ///
++/// Whether a Private texture in a heap needs an image allocation of its own rather than a
++/// binding into the heap's Private memory: dedicated memory required, or the image's memory
++/// types exclude the heap's Private memory type.
++fn private_heap_image_needs_own(memory_type_bits: u32, dedicated: bool, private_bit: u32) -> bool {
++    dedicated || memory_type_bits & private_bit == 0
++}
++
+ /// Err: [`Gap::HeapTexture`] where the image requires an allocation of its own or does not take
+ /// the memory type of `class`.
+ fn heap_fit(
+@@ -13445,6 +13481,114 @@ mod memoryless_transient_tests;
+ mod explicit_in_block_tests {
+     use super::*;
+ 
++    #[test]
++    fn private_heap_own_decision_matches_dedicated_and_memory_types() {
++        // Bit 2 is the heap's Private memory type.
++        let private_bit = 1u32 << 2;
++        assert!(!private_heap_image_needs_own(0b0100, false, private_bit));
++        assert!(!private_heap_image_needs_own(0b1101, false, private_bit));
++        assert!(private_heap_image_needs_own(0b0100, true, private_bit));
++        assert!(private_heap_image_needs_own(0b1001, false, private_bit));
++        assert!(private_heap_image_needs_own(0, false, private_bit));
++    }
++
++    fn own_heap(offset: u64, len: u64) -> HeapRange {
++        HeapRange {
++            block: BlockId(1),
++            offset,
++            len,
++        }
++    }
++
++    fn own_fit(size: u64) -> SizeAndAlign {
++        SizeAndAlign { size, align: 256 }
++    }
++
++    fn refused_place(result: Result<u64, Error>) -> bool {
++        matches!(
++            result,
++            Err(Error::Refused(Refusal::HeapTexturePlace { .. }))
++        )
++    }
++
++    #[test]
++    fn private_heap_own_place_accepts_aligned_range_in_block() {
++        assert!(matches!(
++            heap_place(own_heap(0, 1024), 256, own_fit(256), 4096, 4096),
++            Ok(4352)
++        ));
++        assert!(matches!(
++            heap_place(own_heap(256, 512), 256, own_fit(256), 0, 1024),
++            Ok(512)
++        ));
++    }
++
++    #[test]
++    fn private_heap_own_place_rejects_misaligned_offset_or_base() {
++        for offset in [1, 255, 257, 511] {
++            assert!(refused_place(heap_place(
++                own_heap(0, 1024),
++                offset,
++                own_fit(256),
++                4096,
++                4096
++            )));
++        }
++        assert!(refused_place(heap_place(
++            own_heap(1, 1024),
++            0,
++            own_fit(256),
++            0,
++            2048
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, 1024),
++            0,
++            own_fit(256),
++            128,
++            4096
++        )));
++    }
++
++    #[test]
++    fn private_heap_own_place_rejects_past_heap_end_outside_block_and_overflow() {
++        assert!(refused_place(heap_place(
++            own_heap(0, 1024),
++            768,
++            own_fit(512),
++            0,
++            4096
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, 2048),
++            0,
++            own_fit(256),
++            0,
++            1024
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(768, 512),
++            256,
++            own_fit(256),
++            0,
++            1024
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(0, u64::MAX),
++            u64::MAX - 255,
++            own_fit(256),
++            0,
++            u64::MAX
++        )));
++        assert!(refused_place(heap_place(
++            own_heap(u64::MAX - 255, 512),
++            0,
++            own_fit(256),
++            0,
++            u64::MAX
++        )));
++    }
++
+     fn bind_in_block(
+         at: u64,
+         block_len: u64,
+@@ -13580,3 +13724,55 @@ mod explicit_in_block_tests {
+         ));
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++mod private_heap_own_device_tests {
++    use super::Source;
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::labels::Label;
++    use crate::{
++        Block, Device, HeapRange, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
++        TextureType, TextureUsage,
++    };
++
++    fn heap(device: &Device) -> (Block, HeapRange) {
++        let len = MemoryClass::Private.block_len();
++        let block =
++            (device.take_block(MemoryClass::Private, len)).unwrap_or_else(|error| panic!("{error}"));
++        let heap = HeapRange {
++            block: block.id,
++            offset: 0,
++            len,
++        };
++        (block, heap)
++    }
++
++    #[test]
++    fn every_device_private_heap_own_agrees_with_size_query() {
++        each_device(Label::AliasHeapOwn, |name, _, device| {
++            let (block, heap) = heap(&device);
++            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Private;
++            let fit = (device.heap_texture_size_and_align(&d))
++                .unwrap_or_else(|e| panic!("{name}: private size query answers: {e}"));
++            assert!(fit.size > 0 && fit.align > 0, "{name}: positive fit");
++            let source = (device.heap_source(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap_source at 0: {e}"));
++            if matches!(source, Source::HeapOwn(..)) {
++                if fit.align > 1 {
++                    assert!(
++                        (device.heap_source(&d, heap, 1)).is_err(),
++                        "{name}: misaligned offset refused on HeapOwn path"
++                    );
++                }
++            } else {
++                assert!(matches!(source, Source::Heap(..)), "{name}: Heap source variant");
++            }
++            let made = (device.new_heap_texture_for_views(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap texture made: {e}"));
++            drop(made);
++            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        });
++    }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0043d530c4c9cce444d78f2e888492f77833940a..508f2f3a3d68cd3b18ab2af3106f7ebc58419999 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2718;
++pub const RUNTIME_VERSION: u32 = 2719;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
