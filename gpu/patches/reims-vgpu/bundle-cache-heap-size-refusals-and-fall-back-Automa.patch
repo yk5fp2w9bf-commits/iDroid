@@ -1,4 +1,4 @@
-From 94913dbb5b42b611b58080c66845d636cec07c26 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yk5fp2w9bf-commits
  <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 11:29:52 +0800
@@ -17,7 +17,7 @@ Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.gi
  3 files changed, 35 insertions(+), 9 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxHeap.mm b/guest/bundle/src/RgfxHeap.mm
-index 4deabc6..9440c9d 100644
+index 4deabc6edd42d11afd75051e5dce483f4f6ce0ec..9440c9d98d1e8bbac653774667a0c616504ecfd3 100644
 --- a/guest/bundle/src/RgfxHeap.mm
 +++ b/guest/bundle/src/RgfxHeap.mm
 @@ -596,6 +596,18 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
@@ -40,10 +40,10 @@ index 4deabc6..9440c9d 100644
  	uint64_t offset = 0;
  	if (![self rgfxTakeRange:sa.size align:sa.align offset:&offset]) {
 diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
-index 5fd6d3c..38dd4fd 100644
+index ba7659e447323489b6b49f49c157bdb323d3e482..24f2744a4201dd29e522f05457ceeb414b69caae 100644
 --- a/guest/bundle/src/RgfxSerializer.cpp
 +++ b/guest/bundle/src/RgfxSerializer.cpp
-@@ -248,8 +248,10 @@ constexpr size_t kKeptSizes = 4096;
+@@ -254,8 +254,10 @@ constexpr size_t kKeptSizes = 4096;
  } // namespace
  
  bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc, uint64_t *size,
@@ -55,7 +55,7 @@ index 5fd6d3c..38dd4fd 100644
  	if (m_ask == nullptr)
  		return false;
  	SizeKey key;
-@@ -258,6 +260,11 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+@@ -264,6 +266,11 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
  		std::lock_guard<std::mutex> guard(m_sizesLock);
  		auto it = m_sizes.find(key);
  		if (it != m_sizes.end()) {
@@ -67,7 +67,7 @@ index 5fd6d3c..38dd4fd 100644
  			*size = it->second.size;
  			*align = it->second.align;
  			return true;
-@@ -271,15 +278,20 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+@@ -277,15 +284,20 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
  	RgfxSizeAndAlign answer = {};
  	uint32_t length = 0;
  	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
@@ -94,10 +94,10 @@ index 5fd6d3c..38dd4fd 100644
  }
  
 diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
-index 273e7d6..221d38d 100644
+index 695b43ec2017c4f46fcefc55d4489e08d51a3d48..4d2e70e0909449f1c28cdf47d16ef64962abb501 100644
 --- a/guest/bundle/src/RgfxSerializer.hpp
 +++ b/guest/bundle/src/RgfxSerializer.hpp
-@@ -503,10 +503,11 @@ public:
+@@ -505,10 +505,11 @@ public:
  	/// The size and alignment the host's device gives a texture of shape `desc` in a heap
  	/// (HEAP_TEXTURE_SIZE_AND_ALIGN, under a new id that names nothing): true with them in
  	/// `*size` and `*align` where the device answered, false where no answer came back or the
@@ -112,7 +112,7 @@ index 273e7d6..221d38d 100644
  
  	/// ARGUMENT_LAYOUT of `count` argument descriptors, in their order, under a new id that
  	/// names nothing: the device writes the layout into the `reply_length` bytes at
-@@ -1112,6 +1113,7 @@ private:
+@@ -1116,6 +1117,7 @@ private:
  	struct SizeAnswer {
  		uint64_t size;
  		uint64_t align;
@@ -120,6 +120,3 @@ index 273e7d6..221d38d 100644
  	};
  	std::mutex m_sizesLock;
  	std::unordered_map<SizeKey, SizeAnswer, SizeKeyHash> m_sizes;
--- 
-2.55.0.windows.3
-
