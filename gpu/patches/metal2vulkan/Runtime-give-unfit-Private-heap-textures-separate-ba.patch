@@ -17,48 +17,10 @@ placement and aliasing.
 Upstream-Status: Pending
 Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
 ---
- .../metal2vulkan-runtime/src/tests/alias.rs   | 27 ++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs  |  1 +
- crates/metal2vulkan-runtime/src/texture.rs    | 69 ++++++++++++++++++-
- 3 files changed, 95 insertions(+), 2 deletions(-)
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 119 +++++++++++++++++-
+ 2 files changed, 118 insertions(+), 2 deletions(-)
 
-diff --git a/crates/metal2vulkan-runtime/src/tests/alias.rs b/crates/metal2vulkan-runtime/src/tests/alias.rs
-index cccb6cf2cabbe1aff165304602cb3bf941769c8e..f07ae3221c5da1e155952a095a4d51727f9db2e5 100644
---- a/crates/metal2vulkan-runtime/src/tests/alias.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/alias.rs
-@@ -1938,5 +1938,32 @@ mod on_device {
-                 (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
-             }
-         });
-+    }    /// A Private heap texture that fits its heap block keeps `Source::Heap` (not `HeapOwn`), and
-+    /// the size query and `heap_source` agree on whether an image gets its own backing.
-+    #[test]
-+    fn every_device_private_heap_own_agrees_with_size_query() {
-+        each_device(Label::AliasHeapOwn, |name, _, device| {
-+            let (block, heap) = heap(name, &device);
-+            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
-+            d.usage = TextureUsage::SHADER_READ;
-+            d.storage_mode = StorageMode::Private;
-+            let fit = (device.heap_texture_size_and_align(&d))
-+                .unwrap_or_else(|e| panic!("{name}: private size query answers: {e}"));
-+            assert!(fit.size > 0 && fit.align > 0, "{name}: positive fit");
-+            let source = (device.heap_source(&d, heap, 0))
-+                .unwrap_or_else(|e| panic!("{name}: private heap_source at 0: {e}"));
-+            if matches!(source, Source::HeapOwn(..)) {
-+                assert!(
-+                    private_heap_own_in_range(0, fit.size, heap.len),
-+                    "{name}: size query fits in heap range"
-+                );
-+            } else {
-+                assert!(matches!(source, Source::Heap(..)), "{name}: Heap source variant");
-+            }
-+            let made = (device.new_heap_texture_for_views(&d, heap, 0))
-+                .unwrap_or_else(|e| panic!("{name}: private heap texture made: {e}"));
-+            drop(made);
-+            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
-+        });
-     }
- }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
 index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..5df8b952197027d29df8e2fbb9fc99eddecbb3b2 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
@@ -72,7 +34,7 @@ index 77fce54c633f3e6fa82041d7ec20fc75bf3d02cc..5df8b952197027d29df8e2fbb9fc99ed
      AliasHostWrite = "alias_host_write",
      AliasInPlace = "alias_in_place",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b6895e103c8f404e372da956954fce6e5ed5d841..ef9aaf7ca3971629b4833b909c852a3d31ca33c7 100644
+index b6895e103c8f404e372da956954fce6e5ed5d841..c6c2d322317628819b383b7d910d0eb969494717 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2312,8 +2312,10 @@ impl Device {
@@ -179,3 +141,57 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..ef9aaf7ca3971629b4833b909c852a3d
      fn bind_in_block(
          at: u64,
          block_len: u64,
+@@ -13566,3 +13631,53 @@ mod explicit_in_block_tests {
+         ));
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++mod private_heap_own_device_tests {
++    use super::{private_heap_own_in_range, Source};
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::labels::Label;
++    use crate::{
++        Block, Device, HeapRange, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
++        TextureType, TextureUsage,
++    };
++
++    fn heap(device: &Device) -> (Block, HeapRange) {
++        let len = MemoryClass::Private.block_len();
++        let block =
++            (device.take_block(MemoryClass::Private, len)).unwrap_or_else(|error| panic!("{error}"));
++        let heap = HeapRange {
++            block: block.id,
++            offset: 0,
++            len,
++        };
++        (block, heap)
++    }
++
++    #[test]
++    fn every_device_private_heap_own_agrees_with_size_query() {
++        each_device(Label::AliasHeapOwn, |name, _, device| {
++            let (block, heap) = heap(&device);
++            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Private;
++            let fit = (device.heap_texture_size_and_align(&d))
++                .unwrap_or_else(|e| panic!("{name}: private size query answers: {e}"));
++            assert!(fit.size > 0 && fit.align > 0, "{name}: positive fit");
++            let source = (device.heap_source(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap_source at 0: {e}"));
++            if matches!(source, Source::HeapOwn(..)) {
++                assert!(
++                    private_heap_own_in_range(0, fit.size, heap.len),
++                    "{name}: size query fits in heap range"
++                );
++            } else {
++                assert!(matches!(source, Source::Heap(..)), "{name}: Heap source variant");
++            }
++            let made = (device.new_heap_texture_for_views(&d, heap, 0))
++                .unwrap_or_else(|e| panic!("{name}: private heap texture made: {e}"));
++            drop(made);
++            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        });
++    }
++}
