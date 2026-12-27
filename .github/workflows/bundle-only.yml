@@ -1,0 +1,45 @@
+name: Bundle Only
+
+on:
+  push:
+    branches: [test-heap-fallback]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XCODE_VERSION: "27.2"
+
+jobs:
+  bundle:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Xcode 27.2
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: GPU sources (reims-vgpu)
+        run: scripts/gpu-sources.sh reims-vgpu
+
+      - name: Metal bundles
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      - name: Pack bundles
+        run: |
+          mkdir -p out
+          tar -cf out/reims-bundles.tar -C build/gpu bundle/reims-graphics.bundle bundle-mac/reims-graphics.bundle
+          ls -l out/reims-bundles.tar
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reims-bundles-heap-fallback
+          path: out/reims-bundles.tar
+          retention-days: 3
+          if-no-files-found: error
