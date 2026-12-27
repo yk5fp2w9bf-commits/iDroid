@@ -5,6 +5,10 @@ on:
     branches: [test-heap-fallback]
   workflow_dispatch:
 
+concurrency:
+  group: bundle-only-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -31,15 +35,15 @@ jobs:
       - name: Metal bundles
         run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
 
-      - name: Pack bundles
+      - name: Pack iOS bundle
         run: |
           mkdir -p out
-          tar -cf out/reims-bundles.tar -C build/gpu bundle/reims-graphics.bundle bundle-mac/reims-graphics.bundle
-          ls -l out/reims-bundles.tar
+          tar -cf out/reims-bundle-ios.tar -C build/gpu bundle/reims-graphics.bundle
+          ls -l out/reims-bundle-ios.tar
 
       - uses: actions/upload-artifact@v7
         with:
-          name: reims-bundles-heap-fallback
-          path: out/reims-bundles.tar
+          name: reims-bundle-ios-heap-fallback
+          path: out/reims-bundle-ios.tar
           retention-days: 3
           if-no-files-found: error
