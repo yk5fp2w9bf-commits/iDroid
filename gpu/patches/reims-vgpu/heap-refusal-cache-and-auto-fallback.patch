@@ -1,0 +1,125 @@
+From 94913dbb5b42b611b58080c66845d636cec07c26 Mon Sep 17 00:00:00 2001
+From: yk5fp2w9bf-commits
+ <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 11:29:52 +0800
+Subject: [PATCH] bundle: cache heap size refusals and fall back Automatic
+ private textures to non-heap
+
+On Mali drivers where a texture requires dedicated allocation (e.g. XRING O3 r56p0 15bet0), heapTextureSizeAndAlign refuses the placement. The serializer cached only successful size answers, so guest layout code retried the same failing query over synchronous IPC tens of thousands of times per session, while failed heap placements left Refused objects that cascaded into hundreds of thousands of dropped draws.
+
+Cache host refusals (a valid reply with non-OK status) alongside successful answers, while never caching IPC/transport failures. Pass hostRefused out to callers. In an Automatic heap, when the host refuses a Private texture's heap size, fall back to ordinary non-heap texture creation instead of placing a Refused texture; do not touch heap range bookkeeping. Placement heaps keep their aliasing behavior unchanged.
+
+Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxHeap.mm        | 12 ++++++++++++
+ guest/bundle/src/RgfxSerializer.cpp | 24 ++++++++++++++++++------
+ guest/bundle/src/RgfxSerializer.hpp |  8 +++++---
+ 3 files changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxHeap.mm b/guest/bundle/src/RgfxHeap.mm
+index 4deabc6..9440c9d 100644
+--- a/guest/bundle/src/RgfxHeap.mm
++++ b/guest/bundle/src/RgfxHeap.mm
+@@ -596,6 +596,18 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
+ 		[texture rgfxSetHeap:self]; // the texture keeps the heap alive
+ 		return texture;
+ 	}
++	// A heap placement the host refuses (e.g. dedicated allocation) would stand for a refused
++	// texture; keep Automatic private textures independent of the heap's ranges instead.
++	if (ser != nullptr && _type == MTLHeapTypeAutomatic &&
++	    descriptor.storageMode == MTLStorageModePrivate) {
++		uint64_t hostBytes = 0, hostAlign = 0;
++		bool hostRefused = false;
++		if (!ser->heapTextureSizeAndAlign(rgfxTextureDescriptorFromMTL(descriptor),
++		                                  &hostBytes, &hostAlign, &hostRefused) &&
++		    hostRefused) {
++			return [self.device newTextureWithDescriptor:descriptor];
++		}
++	}
+ 	const MTLSizeAndAlign sa = rgfxHeapTextureSizeAndAlign(ser, descriptor, [self class], _cmd);
+ 	uint64_t offset = 0;
+ 	if (![self rgfxTakeRange:sa.size align:sa.align offset:&offset]) {
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index 5fd6d3c..38dd4fd 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -248,8 +248,10 @@ constexpr size_t kKeptSizes = 4096;
+ } // namespace
+ 
+ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc, uint64_t *size,
+-                                             uint64_t *align)
++                                             uint64_t *align, bool *hostRefused)
+ {
++	if (hostRefused != nullptr)
++		*hostRefused = false;
+ 	if (m_ask == nullptr)
+ 		return false;
+ 	SizeKey key;
+@@ -258,6 +260,11 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+ 		std::lock_guard<std::mutex> guard(m_sizesLock);
+ 		auto it = m_sizes.find(key);
+ 		if (it != m_sizes.end()) {
++			if (it->second.refused) {
++				if (hostRefused != nullptr)
++					*hostRefused = true;
++				return false;
++			}
+ 			*size = it->second.size;
+ 			*align = it->second.align;
+ 			return true;
+@@ -271,15 +278,20 @@ bool RgfxSerializer::heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc,
+ 	RgfxSizeAndAlign answer = {};
+ 	uint32_t length = 0;
+ 	if (!m_ask(m_askContext, &msg, sizeof(msg), &answer, sizeof(answer), &length) ||
+-	    length < sizeof(answer) || answer.header.type != RGFX_EVT_SIZE_AND_ALIGN ||
+-	    answer.status != RGFX_STATUS_OK)
++	    length < sizeof(answer) || answer.header.type != RGFX_EVT_SIZE_AND_ALIGN)
+ 		return false;
+-	*size = answer.size;
+-	*align = answer.align;
+ 	std::lock_guard<std::mutex> guard(m_sizesLock);
+ 	if (m_sizes.size() >= kKeptSizes)
+ 		m_sizes.clear();
+-	m_sizes[key] = {answer.size, answer.align};
++	if (answer.status != RGFX_STATUS_OK) {
++		m_sizes[key] = {0, 0, true};
++		if (hostRefused != nullptr)
++			*hostRefused = true;
++		return false;
++	}
++	*size = answer.size;
++	*align = answer.align;
++	m_sizes[key] = {answer.size, answer.align, false};
+ 	return true;
+ }
+ 
+diff --git a/guest/bundle/src/RgfxSerializer.hpp b/guest/bundle/src/RgfxSerializer.hpp
+index 273e7d6..221d38d 100644
+--- a/guest/bundle/src/RgfxSerializer.hpp
++++ b/guest/bundle/src/RgfxSerializer.hpp
+@@ -503,10 +503,11 @@ public:
+ 	/// The size and alignment the host's device gives a texture of shape `desc` in a heap
+ 	/// (HEAP_TEXTURE_SIZE_AND_ALIGN, under a new id that names nothing): true with them in
+ 	/// `*size` and `*align` where the device answered, false where no answer came back or the
+-	/// device refused the shape. The host's device answers a shape alike each time, so each
+-	/// answered shape is asked once and its answer kept; a refused one is asked again.
++	/// device refused the shape. Each answered shape is asked once and its answer kept, including
++	/// a host refusal (IPC failures are not kept). With `hostRefused` non-null, sets `*hostRefused`
++	/// to true iff the host refused the shape (rather than an IPC failure), even on a cache hit.
+ 	bool heapTextureSizeAndAlign(const RgfxTextureDescriptor &desc, uint64_t *size,
+-	                             uint64_t *align);
++	                             uint64_t *align, bool *hostRefused = nullptr);
+ 
+ 	/// ARGUMENT_LAYOUT of `count` argument descriptors, in their order, under a new id that
+ 	/// names nothing: the device writes the layout into the `reply_length` bytes at
+@@ -1112,6 +1113,7 @@ private:
+ 	struct SizeAnswer {
+ 		uint64_t size;
+ 		uint64_t align;
++		bool refused;
+ 	};
+ 	std::mutex m_sizesLock;
+ 	std::unordered_map<SizeKey, SizeAnswer, SizeKeyHash> m_sizes;
+-- 
+2.55.0.windows.3
+
