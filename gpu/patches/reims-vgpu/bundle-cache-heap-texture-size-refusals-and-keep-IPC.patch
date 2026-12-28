@@ -25,8 +25,8 @@ Signed-off-by: yk5fp2w9bf-commits <306244066+yk5fp2w9bf-commits@users.noreply.gi
  guest/bundle/src/RgfxSerializer.cpp          | 16 ++++--
  guest/bundle/src/RgfxSerializer.hpp          |  4 +-
  guest/bundle/tests/resource_tests.mm         | 52 ++++++++++++++++++++
- guest/bundle/tests/serializer_tests.cpp      | 34 ++++++++++---
- 5 files changed, 120 insertions(+), 16 deletions(-)
+ guest/bundle/tests/serializer_tests.cpp      | 35 ++++++++++---
+ 5 files changed, 121 insertions(+), 16 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
 index 8aad94ac3794b47085768d4b15ca057cb24a1da6..5fd8280e7bcf2c17210b02b30945474260469a84 100644
@@ -212,10 +212,10 @@ index f5d4ef73eae99dad65033f9ff69513500e0e5a3b..d7ecbd6a3e96da26f1b53e6ae4fb208a
  	test_buffer_answers();
  	test_heap_buffers_answer_their_heap();
 diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
-index b8cda9e35c86f49f842a0710abae7362560c2518..4535da529f61086fa1c20acb106e8afcdf07069e 100644
+index b8cda9e35c86f49f842a0710abae7362560c2518..f34b4b4ae7ebdbf09960d476baa736acb9974ff2 100644
 --- a/guest/bundle/tests/serializer_tests.cpp
 +++ b/guest/bundle/tests/serializer_tests.cpp
-@@ -5052,21 +5052,41 @@ void test_heap_texture_size_query()
+@@ -5052,21 +5052,42 @@ void test_heap_texture_size_query()
  	CHECK(ser.heapTextureSizeAndAlign(same, &size, &align));
  	CHECK(size == 264192 && align == 128 && asker.calls == 1);
  
@@ -249,6 +249,7 @@ index b8cda9e35c86f49f842a0710abae7362560c2518..4535da529f61086fa1c20acb106e8afc
 +	CHECK(ser.heapTextureSizeAndAlign(invalid, &size, &align) && size == 264192 && align == 128);
 +	CHECK(asker.calls == 4);
 +
++	size = align = 1; // reset outputs from the successful retry above
 +	// An IPC failure is not kept: later calls ask again until an answer comes back.
 +	RgfxTextureDescriptor flaky = desc;
 +	flaky.height = 512;
